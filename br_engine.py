@@ -6,8 +6,8 @@
 #   \___/  /_/\_\|_____|    |____/|_| |_|___|_____|_____|____/ 
 #
 # [ ENCRYPTED BY @ITZ_JAHID_X ]
-#   Author / Lead  : JXE (@Itz_Jahid_X)
-#   Engine         : JXE-CRYPT v3.0 [MAXIMUM POLYMORPHIC]
+#   Author / Lead  : ASIF (@Itz_Jahid_X)
+#   Engine         : ASIF-CRYPT v3.0 [MAXIMUM POLYMORPHIC]
 #   Protection     : Dynamic S-Box + 3-Pass 
 #   Build ID       : FC2B023CB3E9  |  Timestamp : 2026-12-03 13:54:06 UTC
 #   Integrity Tag  : e44aef6035fd0a387f72469e91984bb6
