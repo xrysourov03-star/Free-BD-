@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-RG BR RANK GLORY — Non-Active & Fast Guest Account Generator
-Integrated from Guest Generator reference for RG Web System.
-Default: 4 accounts, ASIF prefix, Non-Active mode.
+JXE BR RANK GLORY — Non-Active & Fast Guest Account Generator
+Integrated from Guest Generator reference for JXE Web System.
+Default: 4 accounts, JXE prefix, Non-Active mode.
 """
 
 import hmac
 import hashlib
+import re
 import requests
 import string
 import random
@@ -15,6 +16,7 @@ import time
 import os
 import sys
 import uuid
+import threading
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Optional, List, Any, Tuple
@@ -23,11 +25,17 @@ from urllib.parse import quote
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 import urllib3
+import socket
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+try:
+    import urllib3.util.connection as _u3_conn
+    _u3_conn.allowed_gai_family = lambda: socket.AF_INET
+except Exception:
+    pass
 
 # ==================== CONFIG ====================
-CURRENT_DIR = os.path.dirname(os.path.abspath(globals().get("__file__", sys.argv[0]) if globals().get("__file__") else sys.argv[0]))
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 ACCOUNTS_FILE = os.path.join(CURRENT_DIR, "accounts.json")
 
 
@@ -52,7 +60,7 @@ class Config:
     URL_MAJOR_LOGIN = "https://loginbp.ppmainecoonghj.com/MajorLogin"
     URL_MAJOR_REGISTER = "https://loginbp.ppmainecoonghj.com/MajorRegister"
     URL_NEWBIE_CHOICE = "https://loginbp.ppmainecoonghj.com/ChooseNewbieChoice"
-    URL_GETLOGIN_IND = "https://client.ind.freefiremobile.com/GetLoginData"
+    URL_GETLOGIN_IND = "https://clientbp.freefireind.in/GetLoginData"
 
     REGION_LANG = {
         "BD": "bn", "IND": "hi", "PK": "ur", "SG": "en", "ID": "id",
@@ -60,9 +68,9 @@ class Config:
         "SAC": "es", "LK": "en", "VN": "vi", "BR": "pt", "NA": "en"
     }
 
-    BRAND = "RG"
-    PASSWORD_PREFIX = "ASIF"
-    NICK_PREFIX = "ASIF"
+    BRAND = "JXE"
+    PASSWORD_PREFIX = "JXE"
+    NICK_PREFIX = "JXE"
 
 
 # Regional IP pools for authentic MajorLogin registration
@@ -214,39 +222,41 @@ def create_proto(fields: Dict[Any, Any]) -> bytes:
 
 _FIELD_102_BYTES = create_proto({8: 3602980918476556118})
 DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
+_FILE_LOCK = threading.Lock()
 
 def _save_device_entry(uid_key: str, device_id: str, client_ip: str, dev_tuple: Optional[Tuple[str, str, str, str]] = None) -> None:
     model, sys_sw, gpu_r, gpu_v = dev_tuple or random.choice(DEVICES)
     brand = model.split()[0] if model else "Xiaomi"
-    try:
-        devs = {}
-        if os.path.exists(DEVICES_FILE):
-            with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-                if isinstance(d, dict):
-                    devs = d
-        devs[str(uid_key)] = {
-            "unique_device_id": device_id,
-            "client_ip": client_ip,
-            "brand": brand,
-            "model": model,
-            "gpu_renderer": gpu_r,
-            "gpu_version": gpu_v,
-            "system_software": sys_sw,
-        }
-        tmp = DEVICES_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(devs, f, indent=2)
-        os.replace(tmp, DEVICES_FILE)
-    except Exception:
-        pass
+    with _FILE_LOCK:
+        try:
+            devs = {}
+            if os.path.exists(DEVICES_FILE):
+                with open(DEVICES_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                    if isinstance(d, dict):
+                        devs = d
+            devs[str(uid_key)] = {
+                "unique_device_id": device_id,
+                "client_ip": client_ip,
+                "brand": brand,
+                "model": model,
+                "gpu_renderer": gpu_r,
+                "gpu_version": gpu_v,
+                "system_software": sys_sw,
+            }
+            tmp = DEVICES_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(devs, f, indent=2)
+            os.replace(tmp, DEVICES_FILE)
+        except Exception:
+            pass
 
 
-def generate_random_name(prefix: str = "ASIF") -> str:
-    clean_pfx = (prefix or "ASIF").strip().rstrip("_")
-    sup = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
-    suffix = "".join([str(__import__("random").randint(0,9)) for _ in range(7)]).translate(sup)
-    return f"{clean_pfx}{suffix}"
+def generate_random_name(prefix: str = "JXE") -> str:
+    clean_pfx = (prefix or "JXE").strip().rstrip("_")
+    chars = string.ascii_uppercase + string.digits
+    suffix = "".join(random.choices(chars, k=5))
+    return f"{clean_pfx}_{suffix}"
 
 
 def generate_password() -> str:
@@ -258,21 +268,32 @@ def fetch_version_config(region: str = "BD", session: Optional[requests.Session]
     if reg in _VERSION_CONFIG_CACHE:
         return _VERSION_CONFIG_CACHE[reg]
 
-    app_version = "1.132.21"
+    app_version = "1.134.1"
+    s = session or requests.Session()
+    try:
+        ps = s.get("https://play.google.com/store/apps/details?id=com.dts.freefireth&hl=en&gl=US",
+                   headers={"User-Agent": "Mozilla/5.0"}, timeout=5, verify=False)
+        if ps.status_code == 200:
+            matches = re.findall(r'\[\[\["(\d+\.\d+\.\d+)"\]\]', ps.text)
+            if matches:
+                best = max(matches, key=lambda v: tuple(int(x) for x in v.split(".")))
+                if tuple(int(x) for x in best.split(".")) >= (1, 134, 1):
+                    app_version = best
+    except Exception:
+        pass
     lang = Config.REGION_LANG.get(reg, "en")
     url = (
         f"https://version.ggwhitehawk.com/live/ver.php?version={app_version}"
         f"&lang={lang}&device=android&channel=android&appstore=googleplay"
         f"&region={reg}&whitelist_version=1.3.0&whitelist_sp_version=1.0.0"
     )
-    s = session or requests.Session()
-    res = ("OB55", "1.132.21", "https://loginbp.ppmainecoonghj.com/", "https://ffmconnect.ppmainecoonghj.com", app_version)
+    res = ("OB55", "1.134.21", "https://loginbp.ppmainecoonghj.com/", "https://ffmconnect.ppmainecoonghj.com", app_version)
     try:
         r = s.get(url, timeout=5, verify=False)
         if r.status_code == 200:
             j = r.json()
             server_url = j.get("server_url") or "https://loginbp.ppmainecoonghj.com/"
-            remote_version = j.get("remote_version") or "1.132.21"
+            remote_version = j.get("remote_version") or "1.134.21"
             latest_release = j.get("latest_release_version") or "OB55"
             gops = [u.strip() for u in j.get("gop_url", "").split(";") if u.strip()]
             gop_1 = gops[0] if gops else "https://ffmconnect.ppmainecoonghj.com"
@@ -355,6 +376,7 @@ def build_login_and_data_payloads(
         21:  lang_code,
         22:  str(open_id),
         23:  plat_str,
+        26:  reg_upper,
         29:  str(access_token),
         30:  1,
         42:  "WIFI",
@@ -593,12 +615,14 @@ class GarenaClient:
             return False
 
     def get_login_data(self, payload: bytes, jwt_token: str, server_url: str, release_version: str) -> Optional[Dict[str, Any]]:
-        url = f"{server_url.rstrip('/')}/GetLoginData"
+        base = server_url.rstrip("/")
+        url = f"{base}/GetLoginData"
         hdrs = {
             "Accept": "*/*",
             "Accept-Encoding": "deflate, gzip",
             "Authorization": f"Bearer {jwt_token}",
             "Content-Type": "application/x-www-form-urlencoded",
+            "Host": base.replace("https://", "").replace("http://", "").split("/")[0],
             "ReleaseVersion": str(release_version),
             "User-Agent": f"UnityPlayer/{Config.UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "X-GA": "v1 1",
@@ -621,27 +645,30 @@ class GarenaClient:
             return None
 
 
-def _save_account_record(data: Dict[str, Any], output_filename: Optional[str] = None):
+def _save_account_record(data: Dict[str, Any], output_filename: Optional[str] = None) -> None:
     filename = output_filename or Config.ACCOUNTS_FILE
-    existing = []
-    if os.path.exists(filename):
+    with _FILE_LOCK:
+        existing = []
+        if os.path.exists(filename):
+            try:
+                with open(filename, "r", encoding="utf-8") as f:
+                    content = json.load(f)
+                    if isinstance(content, list):
+                        existing = content
+            except Exception:
+                existing = []
+        # Deduplicate by uid
+        for acc in existing:
+            if str(acc.get("uid")) == str(data.get("uid")):
+                return
+        existing.append(data)
         try:
-            with open(filename, "r", encoding="utf-8") as f:
-                content = json.load(f)
-                if isinstance(content, list):
-                    existing = content
+            tmp = filename + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(existing, f, indent=2)
+            os.replace(tmp, filename)
         except Exception:
-            existing = []
-    # Deduplicate by uid
-    for acc in existing:
-        if str(acc.get("uid")) == str(data.get("uid")):
-            return
-    existing.append(data)
-    try:
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(existing, f, indent=2)
-    except Exception:
-        pass
+            pass
 
 
 class AccountGenerator:
@@ -649,7 +676,7 @@ class AccountGenerator:
     def create_one(
         cls,
         region: str = "BD",
-        prefix: str = "ASIF",
+        prefix: str = "JXE",
         session: Optional[requests.Session] = None,
         custom_password: Optional[str] = None,
         output_filename: Optional[str] = None,
@@ -726,7 +753,7 @@ class AccountGenerator:
                         major_payload = mp
                         login_payload = lp
                         break
-                    time.sleep(0.05)
+                    time.sleep(0.01)
 
                 if not res_json:
                     continue
@@ -741,7 +768,6 @@ class AccountGenerator:
                 # Region selection if server_url not yet returned
                 if not server_url_raw:
                     api.choose_region(region, jwt_token, login_url, release_v)
-                    time.sleep(0.05)
                     for _login_att2 in range(3):
                         mp2, lp2 = build_login_and_data_payloads(
                             access_token, open_id, platform, game_version, lang, region, client_ip, device_id=device_id, device_profile=dev_prof
@@ -751,7 +777,7 @@ class AccountGenerator:
                             res_json = res_json2
                             login_payload = lp2
                             break
-                        time.sleep(0.05)
+                        time.sleep(0.01)
 
                     jwt_token = _gd(res_json, 8) or jwt_token
                     server_url_raw = _gd(res_json, 10)
@@ -759,6 +785,8 @@ class AccountGenerator:
 
                 if not server_url_raw:
                     continue
+                if region.upper() == "IND" and ("client.ind.freefiremobile.com" in str(server_url_raw) or "ppmainecoonghj.com" in str(server_url_raw)):
+                    server_url_raw = "https://clientbp.freefireind.in"
 
                 server_time = _gd(res_json, 21)
                 aes_ak = _gd(res_json, 22)
@@ -792,8 +820,8 @@ class AccountGenerator:
 
                 level = 1
                 exp = 0
-                func_addrs = "202.81.106.94:39699"
-                info_addrs = "202.81.106.13:39801"
+                func_addrs = "" if region.upper() == "IND" else "202.81.106.94:39699"
+                info_addrs = "" if region.upper() == "IND" else "202.81.106.13:39801"
 
                 if active_mode:
                     # In-Game Activation Handshake (GetLoginData)
@@ -887,47 +915,59 @@ class AccountGenerator:
         cls,
         count: int = 4,
         region: str = "BD",
-        prefix: str = "ASIF",
+        prefix: str = "JXE",
         active_mode: bool = True,
         callback=None,
     ) -> List[Dict[str, Any]]:
         """
-        Generate multiple accounts (Default: 4 accounts, ASIF prefix, Active mode).
+        Generate multiple accounts concurrently (Default: 4 accounts, JXE prefix, Active mode).
         """
         results: List[Dict[str, Any]] = []
-        if callback:
-            mode_label = "Active" if active_mode else "Non-Active"
-            callback(f"🚀 Initializing RG {mode_label} Guest Generation ({count} accounts, Region: {region})...")
+        cb_lock = threading.Lock()
 
-        for idx in range(1, count + 1):
+        def _emit(msg: str):
             if callback:
-                callback(f"⌛ [Account {idx}/{count}] Generating guest credentials ({prefix}_)...")
+                with cb_lock:
+                    callback(msg)
+
+        mode_label = "Active" if active_mode else "Non-Active"
+        _emit(f"Initializing JXE {mode_label} Guest Generation ({count} accounts, Region: {region})...")
+
+        def _worker(idx: int) -> Optional[Dict[str, Any]]:
+            _emit(f"[Account {idx}/{count}] Generating guest credentials ({prefix}_)...")
             acc = cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
             if acc:
-                results.append(acc)
-                if callback:
-                    callback(f"✅ [Account {idx}/{count}] Created: {acc.get('name')} | UID: {acc.get('uid')} | Status: {acc.get('status')}")
-            else:
-                if callback:
-                    callback(f"⚠️ [Account {idx}/{count}] Generation failed, retrying...")
-                retry_acc = cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
-                if retry_acc:
-                    results.append(retry_acc)
-                    if callback:
-                        callback(f"✅ [Account {idx}/{count}] Created: {retry_acc.get('name')} | UID: {retry_acc.get('uid')}")
+                _emit(f"[OK] [Account {idx}/{count}] Created: {acc.get('name')} | UID: {acc.get('uid')} | Status: {acc.get('status')}")
+                return acc
+            _emit(f"[WARN] [Account {idx}/{count}] Generation failed, retrying...")
+            retry_acc = cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
+            if retry_acc:
+                _emit(f"[OK] [Account {idx}/{count}] Created: {retry_acc.get('name')} | UID: {retry_acc.get('uid')}")
+                return retry_acc
+            return None
 
-        if callback:
-            callback(f"🎉 Generated {len(results)}/{count} RG accounts successfully.")
+        max_workers = min(max(1, count), 8)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_worker, idx) for idx in range(1, count + 1)]
+            for fut in as_completed(futures):
+                try:
+                    acc = fut.result()
+                    if acc:
+                        results.append(acc)
+                except Exception:
+                    pass
+
+        _emit(f"Generated {len(results)}/{count} JXE accounts successfully.")
         return results
 
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("  RG BR RANK GLORY — GUEST ACCOUNT GENERATOR")
+    print("  JXE BR RANK GLORY — GUEST ACCOUNT GENERATOR")
     print("=" * 60)
     def _print_cb(msg):
         print(f"[*] {msg}")
-    res = AccountGenerator.generate_batch(count=4, region="BD", prefix="ASIF", callback=_print_cb)
+    res = AccountGenerator.generate_batch(count=4, region="BD", prefix="JXE", callback=_print_cb)
     print(f"\nCompleted! Generated {len(res)} accounts.")
     for r in res:
         print(f"UID: {r['uid']} | Password: {r['password']} | Name: {r['name']}")
