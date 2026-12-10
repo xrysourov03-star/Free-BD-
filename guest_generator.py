@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-JXE BR RANK GLORY — Non-Active & Fast Guest Account Generator
-Integrated from Guest Generator reference for JXE Web System.
-Default: 4 accounts, JXE prefix, Non-Active mode.
+ASIF BR RANK GLORY — Guest Account Generator (Exact Target Guarantee Loop)
+Keeps running until `count` unique accounts are generated, no matter how long it takes.
 """
 
 import hmac
@@ -14,16 +13,14 @@ import random
 import json
 import time
 import os
-import sys
 import uuid
 import threading
-from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Dict, Optional, List, Any, Tuple
-from urllib.parse import quote
 
 from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad, unpad
+from Crypto.Util.Padding import pad
 import urllib3
 import socket
 
@@ -37,6 +34,7 @@ except Exception:
 # ==================== CONFIG ====================
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 ACCOUNTS_FILE = os.path.join(CURRENT_DIR, "accounts.json")
+DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
 
 
 class Config:
@@ -68,12 +66,14 @@ class Config:
         "SAC": "es", "LK": "en", "VN": "vi", "BR": "pt", "NA": "en"
     }
 
-    BRAND = "JXE"
-    PASSWORD_PREFIX = "JXE"
-    NICK_PREFIX = "JXE"
+    BRAND = "ASIF"
+    PASSWORD_PREFIX = "ASIF"
+    NICK_PREFIX = "ASIF"
+    DEBUG = False
+    LOOP_BACKOFF_BASE = 0.25
+    LOOP_BACKOFF_MAX = 3.0
 
 
-# Regional IP pools for authentic MajorLogin registration
 REGIONAL_IPS = {
     "BD": ["103.145.210.140", "103.191.178.178", "103.191.179.228", "103.205.180.12", "103.108.144.50"],
     "IND": ["103.212.144.10", "49.36.128.45", "106.51.72.18", "117.211.89.20"],
@@ -124,11 +124,20 @@ FIELD_22 = bytes.fromhex(
     "40aca3fc180926d75d4a004d3dff21eb4ea1e8c86e6c9627248eff953e1d192d5c8efc006a7e512388ef2ebdb72ee3ad42d719f28e8f994e12ebf4c"
     "79f2ffe3abd7408ccd2236a7b89b2606247a732c10c4"
 )
-KEYSTREAM = bytes([0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30])
+KEYSTREAM = bytes([
+    0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37, 0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37,
+    0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37, 0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30
+])
 
 _VERSION_CONFIG_CACHE: Dict[str, Tuple[str, str, str, str, str]] = {}
 _VERCFG_SIGN_CACHE: Dict[str, str] = {}
 DEFAULT_VERCFG_SIGN = "1.ca0297f5195a4bdf"
+_FILE_LOCK = threading.Lock()
+
+
+def _log(msg: str) -> None:
+    if Config.DEBUG:
+        print(f"[DEBUG {datetime.now().strftime('%H:%M:%S')}] {msg}")
 
 
 def now_str() -> str:
@@ -187,6 +196,14 @@ def decode_protobuf_dict(data: bytes) -> dict:
                 result[field_num] = {"type": "str", "data": val_bytes.decode("utf-8")}
             except Exception:
                 result[field_num] = {"type": "bytes", "data": val_bytes}
+        elif wire_type == 1:
+            if offset + 8 > len(data):
+                break
+            offset += 8
+        elif wire_type == 5:
+            if offset + 4 > len(data):
+                break
+            offset += 4
         else:
             break
     return result
@@ -220,96 +237,124 @@ def create_proto(fields: Dict[Any, Any]) -> bytes:
             buf.extend(sub)
     return bytes(buf)
 
-_FIELD_102_BYTES = create_proto({8: 3602980918476556118})
-DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
-_FILE_LOCK = threading.Lock()
 
-def _save_device_entry(uid_key: str, device_id: str, client_ip: str, dev_tuple: Optional[Tuple[str, str, str, str]] = None) -> None:
+_FIELD_102_BYTES = create_proto({8: 3602980918476556118})
+
+
+def _atomic_write_json(filepath: str, payload: Any) -> None:
+    parent = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{filepath}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, filepath)
+
+
+def _save_device_entry(
+    uid_key: str,
+    device_id: str,
+    client_ip: str,
+    dev_tuple: Optional[Tuple[str, str, str, str]] = None,
+) -> None:
     model, sys_sw, gpu_r, gpu_v = dev_tuple or random.choice(DEVICES)
     brand = model.split()[0] if model else "Xiaomi"
     with _FILE_LOCK:
-        try:
-            devs = {}
-            if os.path.exists(DEVICES_FILE):
+        devs: Dict[str, Any] = {}
+        if os.path.exists(DEVICES_FILE):
+            try:
                 with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                    if isinstance(d, dict):
-                        devs = d
-            devs[str(uid_key)] = {
-                "unique_device_id": device_id,
-                "client_ip": client_ip,
-                "brand": brand,
-                "model": model,
-                "gpu_renderer": gpu_r,
-                "gpu_version": gpu_v,
-                "system_software": sys_sw,
-            }
-            tmp = DEVICES_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(devs, f, indent=2)
-            os.replace(tmp, DEVICES_FILE)
-        except Exception:
-            pass
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        devs = loaded
+            except Exception as exc:
+                _log(f"devices.json read fallback: {exc}")
+        devs[str(uid_key)] = {
+            "unique_device_id": device_id,
+            "client_ip": client_ip,
+            "brand": brand,
+            "model": model,
+            "gpu_renderer": gpu_r,
+            "gpu_version": gpu_v,
+            "system_software": sys_sw,
+        }
+        try:
+            _atomic_write_json(DEVICES_FILE, devs)
+        except Exception as exc:
+            _log(f"devices.json write error: {exc}")
 
 
-def generate_random_name(prefix: str = "JXE") -> str:
-    clean_pfx = (prefix or "JXE").strip().rstrip("_")
+def generate_random_name(prefix: str = "ASIF") -> str:
+    clean_pfx = (prefix or "ASIF").strip().rstrip("_")
     chars = string.ascii_uppercase + string.digits
     suffix = "".join(random.choices(chars, k=5))
     return f"{clean_pfx}_{suffix}"
 
 
 def generate_password() -> str:
-    return hashlib.sha256((str(uuid.uuid4()) + str(time.time())).encode()).hexdigest().upper()
+    return hashlib.sha256(f"{uuid.uuid4()}-{time.time_ns()}".encode()).hexdigest().upper()
 
 
-def fetch_version_config(region: str = "BD", session: Optional[requests.Session] = None) -> Tuple[str, str, str, str, str]:
+def fetch_version_config(
+    region: str = "BD", session: Optional[requests.Session] = None
+) -> Tuple[str, str, str, str, str]:
     reg = region.upper()
     if reg in _VERSION_CONFIG_CACHE:
         return _VERSION_CONFIG_CACHE[reg]
 
-    app_version = "1.134.1"
+    app_version = Config.GAME_VERSION
     s = session or requests.Session()
     try:
-        ps = s.get("https://play.google.com/store/apps/details?id=com.dts.freefireth&hl=en&gl=US",
-                   headers={"User-Agent": "Mozilla/5.0"}, timeout=5, verify=False)
+        ps = s.get(
+            "https://play.google.com/store/apps/details?id=com.dts.freefireth&hl=en&gl=US",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6,
+            verify=False,
+        )
         if ps.status_code == 200:
             matches = re.findall(r'\[\[\["(\d+\.\d+\.\d+)"\]\]', ps.text)
             if matches:
                 best = max(matches, key=lambda v: tuple(int(x) for x in v.split(".")))
-                if tuple(int(x) for x in best.split(".")) >= (1, 134, 1):
+                if tuple(int(x) for x in best.split(".")) >= (1, 130, 0):
                     app_version = best
-    except Exception:
-        pass
+    except Exception as exc:
+        _log(f"Play Store version fetch skipped: {exc}")
+
     lang = Config.REGION_LANG.get(reg, "en")
     url = (
         f"https://version.ggwhitehawk.com/live/ver.php?version={app_version}"
         f"&lang={lang}&device=android&channel=android&appstore=googleplay"
         f"&region={reg}&whitelist_version=1.3.0&whitelist_sp_version=1.0.0"
     )
-    res = ("OB55", "1.134.21", "https://loginbp.ppmainecoonghj.com/", "https://ffmconnect.ppmainecoonghj.com", app_version)
+    res = (
+        Config.RELEASE_VER,
+        Config.GAME_VERSION,
+        "https://loginbp.ppmainecoonghj.com/",
+        "https://ffmconnect.ppmainecoonghj.com",
+        app_version,
+    )
     try:
-        r = s.get(url, timeout=5, verify=False)
+        r = s.get(url, timeout=6, verify=False)
         if r.status_code == 200:
             j = r.json()
-            server_url = j.get("server_url") or "https://loginbp.ppmainecoonghj.com/"
-            remote_version = j.get("remote_version") or "1.134.21"
-            latest_release = j.get("latest_release_version") or "OB55"
-            gops = [u.strip() for u in j.get("gop_url", "").split(";") if u.strip()]
-            gop_1 = gops[0] if gops else "https://ffmconnect.ppmainecoonghj.com"
-            if j.get("vercfg_sign"):
-                _VERCFG_SIGN_CACHE[reg] = str(j["vercfg_sign"])
-            res = (latest_release, remote_version, server_url, gop_1, app_version)
-    except Exception:
-        pass
+            if isinstance(j, dict):
+                server_url = j.get("server_url") or res[2]
+                remote_version = j.get("remote_version") or res[1]
+                latest_release = j.get("latest_release_version") or res[0]
+                gops = [u.strip() for u in str(j.get("gop_url", "")).split(";") if u.strip()]
+                gop_1 = gops[0] if gops else res[3]
+                if j.get("vercfg_sign"):
+                    _VERCFG_SIGN_CACHE[reg] = str(j["vercfg_sign"])
+                res = (latest_release, remote_version, server_url, gop_1, app_version)
+    except Exception as exc:
+        _log(f"Version endpoint fallback for {reg}: {exc}")
 
     _VERSION_CONFIG_CACHE[reg] = res
     return res
 
 
 _REAL_CLIENT_PROFILE = {
-    8:  "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)",
-    9:  "Handheld",
+    8: "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)",
+    9: "Handheld",
     12: 1666,
     13: 750,
     14: "400",
@@ -330,8 +375,8 @@ _REAL_CLIENT_PROFILE = {
     67: 107339,
     74: "/data/app/com.dts.freefireth-cXks8_q21Wm61sLpm1Mwkw==/lib/arm64",
     77: "b8e0cd5e295eee42f5860d3c86e483dd|/data/app/com.dts.freefireth-cXks8_q21Wm61sLpm1Mwkw==/base.apk",
-    90: "Mymensingh",
-    91: "H",
+    90: "Dhaka",
+    91: "A",
     94: "KqsHTwUcsotzm7T5wpHoa7zprR/0nb96MPMDflVhet3xaqMVtM9nR8cyff0bn0DL/AqN+M57YFwW+60+kUocBgoAwICMqslgRX9NHghmHqoVcF9O",
     96: '{"cur_rate":[50,30,60,90,120],"support_etc2":false}',
     104: 25589,
@@ -340,10 +385,22 @@ _REAL_CLIENT_PROFILE = {
     107: DEFAULT_VERCFG_SIGN,
 }
 
+
+def _aes_encrypt_proto(fields: Dict[Any, Any]) -> bytes:
+    cipher = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
+    return cipher.encrypt(pad(create_proto(fields), AES.block_size))
+
+
 def build_login_and_data_payloads(
-    access_token: str, open_id: str, platform: Any, game_version: str,
-    lang_code: str = "en", region: str = "BD", client_ip: Optional[str] = None,
-    device_id: Optional[str] = None, device_profile: Optional[Dict[str, Any]] = None
+    access_token: str,
+    open_id: str,
+    platform: Any,
+    game_version: str,
+    lang_code: str = "en",
+    region: str = "BD",
+    client_ip: Optional[str] = None,
+    device_id: Optional[str] = None,
+    device_profile: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, bytes]:
     device_id = device_id or f"Google|{uuid.uuid4()}"
     plat_str = str(platform)
@@ -360,42 +417,48 @@ def build_login_and_data_payloads(
     major_login[90] = area_city
     major_login[91] = area_state
     major_login[107] = _VERCFG_SIGN_CACHE.get(reg_upper, DEFAULT_VERCFG_SIGN)
+
     if isinstance(device_profile, dict):
-        if device_profile.get("system_software"): major_login[8] = str(device_profile["system_software"])
-        if device_profile.get("gpu_renderer"): major_login[17] = str(device_profile["gpu_renderer"])
-        if device_profile.get("gpu_version"): major_login[18] = str(device_profile["gpu_version"])
-        if device_profile.get("model"): major_login[25] = str(device_profile["model"])
+        if device_profile.get("system_software"):
+            major_login[8] = str(device_profile["system_software"])
+        if device_profile.get("gpu_renderer"):
+            major_login[17] = str(device_profile["gpu_renderer"])
+        if device_profile.get("gpu_version"):
+            major_login[18] = str(device_profile["gpu_version"])
+        if device_profile.get("model"):
+            major_login[25] = str(device_profile["model"])
+
     major_login.update({
-        3:   now_str_val,
-        4:   "free fire",
-        5:   1 if plat_str in ("1", "4") else plat_int,
-        7:   str(game_version),
-        11:  "WIFI",
-        19:  device_id,
-        20:  client_ip,
-        21:  lang_code,
-        22:  str(open_id),
-        23:  plat_str,
-        26:  reg_upper,
-        29:  str(access_token),
-        30:  1,
-        42:  "WIFI",
-        73:  2,
-        76:  1,
-        78:  3,
-        79:  2,
-        81:  "64",
-        83:  "2019121229",
-        85:  3,
-        86:  "OpenGLES2",
-        87:  4095,
-        88:  plat_int,
-        92:  random.randint(5000, 9000),
-        93:  "android",
-        95:  111207,
-        97:  1,
-        98:  1,
-        99:  plat_str,
+        3: now_str_val,
+        4: "free fire",
+        5: 1 if plat_str in ("1", "4") else plat_int,
+        7: str(game_version),
+        11: "WIFI",
+        19: device_id,
+        20: client_ip,
+        21: lang_code,
+        22: str(open_id),
+        23: plat_str,
+        26: reg_upper,
+        29: str(access_token),
+        30: 1,
+        42: "WIFI",
+        73: 2,
+        76: 1,
+        78: 3,
+        79: 2,
+        81: "64",
+        83: Config.GAME_VERSION_CODE,
+        85: 3,
+        86: "OpenGLES2",
+        87: 4095,
+        88: plat_int,
+        92: random.randint(5000, 9000),
+        93: "android",
+        95: 111207,
+        97: 1,
+        98: 1,
+        99: plat_str,
         100: plat_str,
         102: _FIELD_102_BYTES,
     })
@@ -404,28 +467,21 @@ def build_login_and_data_payloads(
     get_login_data[99] = "0"
     get_login_data[103] = 1
 
-    cipher1 = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
-    enc_ml = cipher1.encrypt(pad(create_proto(major_login), AES.block_size))
-
-    cipher2 = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
-    enc_ld = cipher2.encrypt(pad(create_proto(get_login_data), AES.block_size))
-
-    return enc_ml, enc_ld
+    return _aes_encrypt_proto(major_login), _aes_encrypt_proto(get_login_data)
 
 
 class GarenaClient:
     def __init__(self, session: Optional[requests.Session] = None):
         self.session = session or requests.Session()
 
-    def register_account(self, password: str, gop_url: str, app_version: str, retries: int = 3) -> Optional[int]:
+    @staticmethod
+    def _sign_body(body_str: str) -> str:
+        return hmac.new(Config.API_SECRET_KEY.encode(), body_str.encode(), hashlib.sha256).hexdigest()
+
+    def register_account(
+        self, password: str, gop_url: str, app_version: str, retries: int = 3
+    ) -> Optional[int]:
         url = Config.URL_GUEST_REGISTER
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": random.choice(USER_AGENTS),
-            "X-GA-SV": Config.GA_SV,
-            "ReleaseVersion": Config.RELEASE_VER,
-        }
         body = {
             "password": password,
             "app_id": Config.APP_ID,
@@ -433,30 +489,33 @@ class GarenaClient:
             "source": 2,
         }
         data_str = json.dumps(body, separators=(",", ":"))
-        sig = hmac.new(Config.API_SECRET_KEY.encode(), data_str.encode(), hashlib.sha256).hexdigest()
-        headers["Authorization"] = f"Signature {sig}"
+        sig = self._sign_body(data_str)
 
-        for _ in range(retries):
+        for attempt in range(1, retries + 1):
+            headers = {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": random.choice(USER_AGENTS),
+                "X-GA-SV": Config.GA_SV,
+                "ReleaseVersion": Config.RELEASE_VER,
+                "Authorization": f"Signature {sig}",
+            }
             try:
-                resp = self.session.post(url, headers=headers, data=data_str, verify=False, timeout=6)
+                resp = self.session.post(url, headers=headers, data=data_str, verify=False, timeout=8)
                 if resp.status_code == 200:
                     rj = resp.json()
-                    uid = rj.get("data", {}).get("uid") or rj.get("uid")
+                    uid = (rj.get("data") or {}).get("uid") or rj.get("uid")
                     if uid:
                         return int(uid)
-            except Exception:
-                time.sleep(0.1)
+            except Exception as exc:
+                _log(f"register_account attempt {attempt} error: {exc}")
+            time.sleep(0.2 * attempt)
         return None
 
-    def grant_token(self, uid: int, password: str, gop_url: str, app_version: str, retries: int = 3) -> Optional[Dict[str, Any]]:
+    def grant_token(
+        self, uid: int, password: str, gop_url: str, app_version: str, retries: int = 3
+    ) -> Optional[Dict[str, Any]]:
         url = Config.URL_TOKEN_GRANT
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": random.choice(USER_AGENTS),
-            "X-GA-SV": Config.GA_SV,
-            "ReleaseVersion": Config.RELEASE_VER,
-        }
         body = {
             "uid": uid,
             "password": password,
@@ -465,21 +524,42 @@ class GarenaClient:
             "client_type": 2,
             "response_type": "token",
         }
-        for _ in range(retries):
+        data_str = json.dumps(body, separators=(",", ":"))
+        sig = self._sign_body(data_str)
+
+        for attempt in range(1, retries + 1):
+            headers = {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": random.choice(USER_AGENTS),
+                "X-GA-SV": Config.GA_SV,
+                "ReleaseVersion": Config.RELEASE_VER,
+                "Authorization": f"Signature {sig}",
+            }
             try:
-                resp = self.session.post(url, headers=headers, json=body, verify=False, timeout=6)
+                resp = self.session.post(url, headers=headers, data=data_str, verify=False, timeout=8)
                 if resp.status_code == 200:
                     rj = resp.json()
-                    data = rj.get("data", {})
-                    if "open_id" in data and "access_token" in data:
+                    data = rj.get("data") or rj
+                    if isinstance(data, dict) and data.get("open_id") and data.get("access_token"):
                         return data
-            except Exception:
-                time.sleep(0.1)
+            except Exception as exc:
+                _log(f"grant_token attempt {attempt} error: {exc}")
+            time.sleep(0.2 * attempt)
         return None
 
-    def major_register(self, release_v: str, access_token: str, open_id: str, name: str, game_version: str, login_url: str, lang: str = "en") -> bool:
+    def major_register(
+        self,
+        release_v: str,
+        access_token: str,
+        open_id: str,
+        name: str,
+        game_version: str,
+        login_url: str,
+        lang: str = "en",
+    ) -> bool:
         url = f"{login_url.rstrip('/')}/MajorRegister"
-        field14 = bytes(ord(c) ^ KEYSTREAM[i % 32] for i, c in enumerate(open_id))
+        field14 = bytes(ord(c) ^ KEYSTREAM[i % len(KEYSTREAM)] for i, c in enumerate(open_id))
         fields = {
             1: name,
             2: access_token,
@@ -495,11 +575,11 @@ class GarenaClient:
             21: 1,
             22: FIELD_22,
         }
-        proto = create_proto(fields)
-        cipher = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
-        payload = cipher.encrypt(pad(proto, AES.block_size))
+        payload = _aes_encrypt_proto(fields)
+        host = url.replace("https://", "").replace("http://", "").split("/")[0]
 
         hdrs = {
+            "Host": host,
             "Accept": "*/*",
             "Accept-Encoding": "deflate, gzip",
             "Authorization": "Bearer ",
@@ -510,49 +590,59 @@ class GarenaClient:
             "X-GA-SV": str(int(time.time())),
             "X-Unity-Version": Config.UNITY_VERSION,
         }
-        for _ in range(2):
+        for attempt in range(1, 4):
             try:
                 resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=8)
                 if resp.status_code == 200:
                     return True
-            except Exception:
-                time.sleep(0.1)
+            except Exception as exc:
+                _log(f"major_register attempt {attempt} error: {exc}")
+            time.sleep(0.2 * attempt)
         return False
 
-    def major_login(self, payload: bytes, login_url: str, release_version: str, retries: int = 3) -> Optional[Dict[str, Any]]:
+    def major_login(
+        self,
+        payload: bytes,
+        login_url: str,
+        release_version: str,
+        retries: int = 3,
+    ) -> Optional[Dict[str, Any]]:
         url = f"{login_url.rstrip('/')}/MajorLogin"
+        host = url.replace("https://", "").replace("http://", "").split("/")[0]
         hdrs = {
-            "Host": "loginbp.ppmainecoonghj.com",
+            "Host": host,
             "Accept": "*/*",
             "Accept-Encoding": "deflate, gzip",
             "Authorization": "Bearer ",
             "Content-Type": "application/x-www-form-urlencoded",
-            "ReleaseVersion": release_version,
+            "ReleaseVersion": str(release_version),
             "User-Agent": f"UnityPlayer/{Config.UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "X-GA": "v1 1",
             "X-GA-SV": str(int(time.time())),
             "X-Unity-Version": Config.UNITY_VERSION,
         }
-        for _ in range(retries):
+        offsets = [0, 64, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4]
+
+        for attempt in range(1, retries + 1):
             try:
                 resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=8)
-                if resp.status_code != 200 or len(resp.content) < 40:
+                if resp.status_code != 200 or len(resp.content) < 20:
                     continue
                 if b"Protection Bypass" in resp.content or b"account banned" in resp.content.lower():
                     return None
+
                 best = None
                 best_score = -1
                 best_off = 0
-                for offset in [0, 64, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4]:
+                for offset in offsets:
                     if offset >= len(resp.content):
                         continue
-                    cb = resp.content[offset:]
-                    cand = decode_protobuf_dict(cb)
+                    cand = decode_protobuf_dict(resp.content[offset:])
                     if not cand:
                         continue
                     keys = set(cand.keys())
-                    has_jwt = ("8" in keys) or (8 in keys)
-                    has_url = ("10" in keys) or (10 in keys)
+                    has_jwt = "8" in keys
+                    has_url = "10" in keys
                     score = len(cand) + (100 if has_jwt else 0) + (50 if has_url else 0)
                     if score > best_score:
                         best = cand
@@ -560,44 +650,51 @@ class GarenaClient:
                         best_off = offset
                     if has_jwt and has_url:
                         break
-                if best and (("8" in best) or (8 in best)):
+
+                if best and ("8" in best):
                     best["__RAW_HEX__"] = resp.content.hex()
                     best["__OFFSET__"] = best_off
                     return best
-            except Exception:
-                time.sleep(0.05)
+            except Exception as exc:
+                _log(f"major_login attempt {attempt} error: {exc}")
+            time.sleep(0.15 * attempt)
         return None
 
-    def choose_region(self, region: str, jwt_token: str, login_url: str, release_version: str) -> bool:
+    def choose_region(
+        self, region: str, jwt_token: str, login_url: str, release_version: str
+    ) -> bool:
         region_code = region.upper()
         url = f"{login_url.rstrip('/')}/ChooseRegion"
-        proto = create_proto({1: region_code})
-        cipher = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
-        payload = cipher.encrypt(pad(proto, AES.block_size))
+        payload = _aes_encrypt_proto({1: region_code})
+        host = url.replace("https://", "").replace("http://", "").split("/")[0]
         hdrs = {
+            "Host": host,
             "Accept-Encoding": "gzip",
             "Authorization": f"Bearer {jwt_token}",
             "Connection": "Keep-Alive",
             "Content-Type": "application/x-www-form-urlencoded",
-            "ReleaseVersion": release_version,
+            "ReleaseVersion": str(release_version),
             "User-Agent": f"UnityPlayer/{Config.UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "X-GA": "v1 1",
             "X-GA-SV": str(int(time.time())),
             "X-Unity-Version": Config.UNITY_VERSION,
         }
         try:
-            r = self.session.post(url, data=payload, headers=hdrs, verify=False, timeout=6)
+            r = self.session.post(url, data=payload, headers=hdrs, verify=False, timeout=8)
             return r.status_code == 200
-        except Exception:
+        except Exception as exc:
+            _log(f"choose_region error: {exc}")
             return False
 
-    def choose_newbie_choice(self, access_token: str, jwt_token: str, login_url: str, release_version: str) -> bool:
+    def choose_newbie_choice(
+        self, access_token: str, jwt_token: str, login_url: str, release_version: str
+    ) -> bool:
         auth_token = jwt_token or access_token
-        proto = create_proto({1: 1, 2: 1, 3: 1})
-        cipher = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
-        payload = cipher.encrypt(pad(proto, AES.block_size))
+        payload = _aes_encrypt_proto({1: 1, 2: 1, 3: 1})
         url = f"{login_url.rstrip('/')}/ChooseNewbieChoice"
+        host = url.replace("https://", "").replace("http://", "").split("/")[0]
         hdrs = {
+            "Host": host,
             "User-Agent": f"UnityPlayer/{Config.UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "Accept": "*/*",
             "Accept-Encoding": "deflate, gzip",
@@ -609,20 +706,24 @@ class GarenaClient:
             "X-Unity-Version": Config.UNITY_VERSION,
         }
         try:
-            r = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=6)
+            r = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=8)
             return r.status_code == 200
-        except Exception:
+        except Exception as exc:
+            _log(f"choose_newbie_choice error: {exc}")
             return False
 
-    def get_login_data(self, payload: bytes, jwt_token: str, server_url: str, release_version: str) -> Optional[Dict[str, Any]]:
+    def get_login_data(
+        self, payload: bytes, jwt_token: str, server_url: str, release_version: str
+    ) -> Optional[Dict[str, Any]]:
         base = server_url.rstrip("/")
         url = f"{base}/GetLoginData"
+        host = base.replace("https://", "").replace("http://", "").split("/")[0]
         hdrs = {
             "Accept": "*/*",
             "Accept-Encoding": "deflate, gzip",
             "Authorization": f"Bearer {jwt_token}",
             "Content-Type": "application/x-www-form-urlencoded",
-            "Host": base.replace("https://", "").replace("http://", "").split("/")[0],
+            "Host": host,
             "ReleaseVersion": str(release_version),
             "User-Agent": f"UnityPlayer/{Config.UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "X-GA": "v1 1",
@@ -632,43 +733,41 @@ class GarenaClient:
         }
         try:
             resp = self.session.post(url, headers=hdrs, data=payload, verify=False, timeout=10)
-            if resp.status_code != 200 or len(resp.content) < 50:
+            if resp.status_code != 200 or len(resp.content) < 20:
                 return None
             for off in [0, 64, 48, 32, 16, 8, 4]:
                 if off >= len(resp.content):
                     continue
                 cand = decode_protobuf_dict(resp.content[off:])
-                if cand and ("6" in cand or 6 in cand or "7" in cand or 7 in cand):
+                if cand and any(k in cand for k in ("1", "4", "6", "7")):
                     return cand
             return None
-        except Exception:
+        except Exception as exc:
+            _log(f"get_login_data error: {exc}")
             return None
 
 
 def _save_account_record(data: Dict[str, Any], output_filename: Optional[str] = None) -> None:
     filename = output_filename or Config.ACCOUNTS_FILE
     with _FILE_LOCK:
-        existing = []
+        existing: List[Dict[str, Any]] = []
         if os.path.exists(filename):
             try:
                 with open(filename, "r", encoding="utf-8") as f:
                     content = json.load(f)
                     if isinstance(content, list):
                         existing = content
-            except Exception:
-                existing = []
-        # Deduplicate by uid
-        for acc in existing:
-            if str(acc.get("uid")) == str(data.get("uid")):
-                return
+            except Exception as exc:
+                _log(f"accounts.json read warning: {exc}")
+
+        if any(str(acc.get("uid")) == str(data.get("uid")) for acc in existing):
+            return
+
         existing.append(data)
         try:
-            tmp = filename + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(existing, f, indent=2)
-            os.replace(tmp, filename)
-        except Exception:
-            pass
+            _atomic_write_json(filename, existing)
+        except Exception as exc:
+            _log(f"accounts.json write error: {exc}")
 
 
 class AccountGenerator:
@@ -676,43 +775,35 @@ class AccountGenerator:
     def create_one(
         cls,
         region: str = "BD",
-        prefix: str = "JXE",
+        prefix: str = "ASIF",
         session: Optional[requests.Session] = None,
         custom_password: Optional[str] = None,
         output_filename: Optional[str] = None,
         active_mode: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        """
-        Creates one Free Fire Guest account.
-        Defaults to Active mode (active_mode=True) for full OB55 in-game initialization.
-        """
         api = GarenaClient(session)
 
-        def _gd(rj, k):
+        def _gd(rj: Optional[Dict[str, Any]], k: Any) -> Any:
             if not rj:
                 return None
             v = rj.get(str(k))
-            if isinstance(v, dict) and "data" in v:
-                return v["data"]
-            if k in rj and not isinstance(rj[k], dict):
-                return rj[k]
             if isinstance(v, dict):
                 return v.get("data")
+            if k in rj:
+                return rj[k]
             return None
 
         release_v, game_version, login_url, gop_url, app_version = fetch_version_config(region, api.session)
         lang = Config.REGION_LANG.get(region.upper(), "en")
 
-        for _attempt in range(3):
+        for attempt in range(1, 4):
             try:
                 password = custom_password or generate_password()
 
-                # 1. Guest Registration
                 uid = api.register_account(password, gop_url, app_version)
                 if not uid:
                     continue
 
-                # 2. Token Grant
                 tok = api.grant_token(uid, password, gop_url, app_version)
                 if not tok:
                     continue
@@ -729,12 +820,12 @@ class AccountGenerator:
                     "gpu_renderer": dev_tuple[2],
                     "gpu_version": dev_tuple[3],
                 }
-                _save_device_entry(uid, device_id, client_ip, dev_tuple=dev_tuple)
-                _save_device_entry(open_id, device_id, client_ip, dev_tuple=dev_tuple)
+                _save_device_entry(str(uid), device_id, client_ip, dev_tuple=dev_tuple)
+                _save_device_entry(str(open_id), device_id, client_ip, dev_tuple=dev_tuple)
 
-                # 3. Payloads & MajorRegister
                 major_payload, login_payload = build_login_and_data_payloads(
-                    access_token, open_id, platform, game_version, lang, region, client_ip, device_id=device_id, device_profile=dev_prof
+                    access_token, open_id, platform, game_version, lang, region,
+                    client_ip, device_id=device_id, device_profile=dev_prof,
                 )
 
                 nick = generate_random_name(prefix)
@@ -742,18 +833,18 @@ class AccountGenerator:
                 if not mreg_ok:
                     continue
 
-                # 4. MajorLogin
                 res_json = None
-                for _login_att in range(3):
+                for _ in range(3):
                     mp, lp = build_login_and_data_payloads(
-                        access_token, open_id, platform, game_version, lang, region, client_ip, device_id=device_id, device_profile=dev_prof
+                        access_token, open_id, platform, game_version, lang, region,
+                        client_ip, device_id=device_id, device_profile=dev_prof,
                     )
                     res_json = api.major_login(mp, login_url, release_v)
-                    if res_json and (("8" in res_json) or (8 in res_json)):
+                    if res_json and ("8" in res_json):
                         major_payload = mp
                         login_payload = lp
                         break
-                    time.sleep(0.01)
+                    time.sleep(0.05)
 
                 if not res_json:
                     continue
@@ -765,19 +856,19 @@ class AccountGenerator:
                 if not jwt_token:
                     continue
 
-                # Region selection if server_url not yet returned
                 if not server_url_raw:
                     api.choose_region(region, jwt_token, login_url, release_v)
-                    for _login_att2 in range(3):
+                    for _ in range(3):
                         mp2, lp2 = build_login_and_data_payloads(
-                            access_token, open_id, platform, game_version, lang, region, client_ip, device_id=device_id, device_profile=dev_prof
+                            access_token, open_id, platform, game_version, lang, region,
+                            client_ip, device_id=device_id, device_profile=dev_prof,
                         )
                         res_json2 = api.major_login(mp2, login_url, release_v)
-                        if res_json2 and (("10" in res_json2) or (10 in res_json2)):
+                        if res_json2 and ("10" in res_json2):
                             res_json = res_json2
                             login_payload = lp2
                             break
-                        time.sleep(0.01)
+                        time.sleep(0.05)
 
                     jwt_token = _gd(res_json, 8) or jwt_token
                     server_url_raw = _gd(res_json, 10)
@@ -785,7 +876,11 @@ class AccountGenerator:
 
                 if not server_url_raw:
                     continue
-                if region.upper() == "IND" and ("client.ind.freefiremobile.com" in str(server_url_raw) or "ppmainecoonghj.com" in str(server_url_raw)):
+
+                if region.upper() == "IND" and (
+                    "client.ind.freefiremobile.com" in str(server_url_raw)
+                    or "ppmainecoonghj.com" in str(server_url_raw)
+                ):
                     server_url_raw = "https://clientbp.freefireind.in"
 
                 server_time = _gd(res_json, 21)
@@ -795,27 +890,42 @@ class AccountGenerator:
                     try:
                         _raw = bytes.fromhex(res_json["__RAW_HEX__"])[int(res_json["__OFFSET__"]):]
                         _off = 0
-                        _rf = {}
+                        _rf: Dict[int, bytes] = {}
                         while _off < len(_raw):
                             _tag, _off = decode_varint(_raw, _off)
-                            if _tag is None: break
+                            if _tag is None:
+                                break
                             _fn, _wt = _tag >> 3, _tag & 7
-                            if _wt == 0: _, _off = decode_varint(_raw, _off)
+                            if _wt == 0:
+                                _, _off = decode_varint(_raw, _off)
                             elif _wt == 2:
                                 _ln, _off = decode_varint(_raw, _off)
-                                if _ln is None or _off + _ln > len(_raw): break
-                                _rf[_fn] = _raw[_off:_off + _ln]; _off += _ln
-                            elif _wt == 1: _off += 8
-                            elif _wt == 5: _off += 4
-                            else: break
+                                if _ln is None or _off + _ln > len(_raw):
+                                    break
+                                _rf[_fn] = _raw[_off:_off + _ln]
+                                _off += _ln
+                            elif _wt == 1:
+                                _off += 8
+                            elif _wt == 5:
+                                _off += 4
+                            else:
+                                break
                         if isinstance(_rf.get(22), (bytes, bytearray)) and len(_rf[22]) == 16:
                             aes_ak = _rf[22]
                         if isinstance(_rf.get(23), (bytes, bytearray)) and len(_rf[23]) == 16:
                             iv_i = _rf[23]
-                    except Exception:
-                        pass
-                ak_hex = (aes_ak.hex() if isinstance(aes_ak, (bytes, bytearray)) else (str(aes_ak).encode("latin1").hex() if isinstance(aes_ak, str) and len(aes_ak) == 16 else (str(aes_ak) if aes_ak else "")))
-                iv_hex = (iv_i.hex() if isinstance(iv_i, (bytes, bytearray)) else (str(iv_i).encode("latin1").hex() if isinstance(iv_i, str) and len(iv_i) == 16 else (str(iv_i) if iv_i else "")))
+                    except Exception as exc:
+                        _log(f"Raw AES key extraction error: {exc}")
+
+                def _to_hex(val: Any) -> str:
+                    if isinstance(val, (bytes, bytearray)):
+                        return val.hex()
+                    if isinstance(val, str) and len(val) == 16:
+                        return val.encode("latin1").hex()
+                    return str(val) if val else ""
+
+                ak_hex = _to_hex(aes_ak)
+                iv_hex = _to_hex(iv_i)
                 st_val = int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time())
 
                 level = 1
@@ -824,11 +934,10 @@ class AccountGenerator:
                 info_addrs = "" if region.upper() == "IND" else "202.81.106.13:39801"
 
                 if active_mode:
-                    # In-Game Activation Handshake (GetLoginData)
                     try:
                         ld_data = api.get_login_data(login_payload, jwt_token, server_url_raw, release_v)
                         if ld_data:
-                            def _gf(f, d=None):
+                            def _gf(f: int, d: Any = None) -> Any:
                                 v = ld_data.get(str(f), {}).get("data")
                                 return v if v is not None else d
                             level = int(_gf(6, 2) or 2)
@@ -842,71 +951,47 @@ class AccountGenerator:
                         else:
                             level = 2
                             exp = 48
-                    except Exception:
+                    except Exception as exc:
+                        _log(f"get_login_data fallback: {exc}")
                         level = 2
                         exp = 48
 
-                    # Newbie Choice Handshake
                     try:
                         api.choose_newbie_choice(access_token, jwt_token, login_url, release_v)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log(f"choose_newbie_choice warning: {exc}")
 
-                    record = {
-                        "uid": str(uid),
-                        "password": password,
-                        "account_id": str(account_id or ""),
-                        "name": nick,
-                        "region": region.upper(),
-                        "date_created": now_str(),
-                        "jwt_token": jwt_token,
-                        "server_url": server_url_raw,
-                        "functional_addrs": func_addrs,
-                        "informational_addrs": info_addrs,
-                        "access_token": access_token,
-                        "server_time": st_val,
-                        "aes_ak": ak_hex,
-                        "iv_i": iv_hex,
-                        "activation": True,
-                        "activated": True,
-                        "status": "ACTIVE",
-                        "password_source": "custom" if custom_password else "generated",
-                        "level": level,
-                        "exp": exp,
-                        "bio": None,
-                        "bio_status": False,
-                    }
-                else:
-                    record = {
-                        "uid": str(uid),
-                        "password": password,
-                        "account_id": str(account_id or ""),
-                        "name": nick,
-                        "region": region.upper(),
-                        "date_created": now_str(),
-                        "jwt_token": jwt_token,
-                        "server_url": server_url_raw,
-                        "functional_addrs": "202.81.106.94:39699",
-                        "informational_addrs": "202.81.106.13:39801",
-                        "access_token": access_token,
-                        "server_time": st_val,
-                        "aes_ak": ak_hex,
-                        "iv_i": iv_hex,
-                        "activation": False,
-                        "activated": False,
-                        "status": "NON-ACTIVE",
-                        "password_source": "custom" if custom_password else "generated",
-                        "level": 1,
-                        "exp": 0,
-                        "bio": None,
-                        "bio_status": False,
-                    }
+                record = {
+                    "uid": str(uid),
+                    "password": password,
+                    "account_id": str(account_id or ""),
+                    "name": nick,
+                    "region": region.upper(),
+                    "date_created": now_str(),
+                    "jwt_token": jwt_token,
+                    "server_url": server_url_raw,
+                    "functional_addrs": func_addrs if active_mode else "202.81.106.94:39699",
+                    "informational_addrs": info_addrs if active_mode else "202.81.106.13:39801",
+                    "access_token": access_token,
+                    "server_time": st_val,
+                    "aes_ak": ak_hex,
+                    "iv_i": iv_hex,
+                    "activation": bool(active_mode),
+                    "activated": bool(active_mode),
+                    "status": "ACTIVE" if active_mode else "NON-ACTIVE",
+                    "password_source": "custom" if custom_password else "generated",
+                    "level": level if active_mode else 1,
+                    "exp": exp if active_mode else 0,
+                    "bio": None,
+                    "bio_status": False,
+                }
 
                 _save_account_record(record, output_filename)
                 return record
 
-            except Exception:
-                time.sleep(0.1)
+            except Exception as exc:
+                _log(f"create_one attempt {attempt} crashed: {exc}")
+                time.sleep(0.2 * attempt)
 
         return None
 
@@ -915,59 +1000,105 @@ class AccountGenerator:
         cls,
         count: int = 4,
         region: str = "BD",
-        prefix: str = "JXE",
+        prefix: str = "ASIF",
         active_mode: bool = True,
         callback=None,
+        stop_event: Optional[threading.Event] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Generate multiple accounts concurrently (Default: 4 accounts, JXE prefix, Active mode).
+        Keeps looping until `count` unique accounts are generated (e.g., if target is 4 and only
+        2 or 3 succeed in a round, it keeps dispatching more tasks until all 4 are created).
         """
+        target = max(1, int(count))
         results: List[Dict[str, Any]] = []
+        seen_uids = set()
+        state_lock = threading.Lock()
         cb_lock = threading.Lock()
+        consecutive_misses = 0
+        round_num = 0
 
-        def _emit(msg: str):
+        def _emit(msg: str) -> None:
             if callback:
                 with cb_lock:
                     callback(msg)
 
         mode_label = "Active" if active_mode else "Non-Active"
-        _emit(f"Initializing JXE {mode_label} Guest Generation ({count} accounts, Region: {region})...")
+        _emit(f"Target locked: {target} {mode_label} accounts (Region: {region}). Running until target is hit...")
 
-        def _worker(idx: int) -> Optional[Dict[str, Any]]:
-            _emit(f"[Account {idx}/{count}] Generating guest credentials ({prefix}_)...")
-            acc = cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
-            if acc:
-                _emit(f"[OK] [Account {idx}/{count}] Created: {acc.get('name')} | UID: {acc.get('uid')} | Status: {acc.get('status')}")
-                return acc
-            _emit(f"[WARN] [Account {idx}/{count}] Generation failed, retrying...")
-            retry_acc = cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
-            if retry_acc:
-                _emit(f"[OK] [Account {idx}/{count}] Created: {retry_acc.get('name')} | UID: {retry_acc.get('uid')}")
-                return retry_acc
-            return None
+        def _worker(slot_num: int) -> Optional[Dict[str, Any]]:
+            if stop_event and stop_event.is_set():
+                return None
+            return cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
 
-        max_workers = min(max(1, count), 8)
+        max_workers = min(target, 8)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(_worker, idx) for idx in range(1, count + 1)]
-            for fut in as_completed(futures):
-                try:
-                    acc = fut.result()
-                    if acc:
-                        results.append(acc)
-                except Exception:
-                    pass
+            while True:
+                if stop_event and stop_event.is_set():
+                    _emit(f"Stopped externally at {len(results)}/{target} accounts.")
+                    break
 
-        _emit(f"Generated {len(results)}/{count} JXE accounts successfully.")
-        return results
+                with state_lock:
+                    current_count = len(results)
+                    if current_count >= target:
+                        break
+                    remaining = target - current_count
+
+                round_num += 1
+                batch_size = min(remaining, max_workers)
+                _emit(f"[Round {round_num}] Have {current_count}/{target} — dispatching {batch_size} more...")
+
+                futures = [pool.submit(_worker, i) for i in range(batch_size)]
+                round_added = 0
+
+                for fut in as_completed(futures):
+                    if stop_event and stop_event.is_set():
+                        break
+                    try:
+                        acc = fut.result()
+                    except Exception as exc:
+                        _log(f"worker exception: {exc}")
+                        acc = None
+
+                    if acc:
+                        uid_str = str(acc.get("uid", ""))
+                        with state_lock:
+                            if len(results) < target and uid_str and uid_str not in seen_uids:
+                                seen_uids.add(uid_str)
+                                results.append(acc)
+                                round_added += 1
+                                _emit(
+                                    f"[OK] [{len(results)}/{target}] Created: {acc.get('name')} | UID: {uid_str} | Status: {acc.get('status')}"
+                                )
+
+                if len(results) >= target:
+                    break
+
+                if round_added == 0:
+                    consecutive_misses += 1
+                    sleep_sec = min(Config.LOOP_BACKOFF_MAX, Config.LOOP_BACKOFF_BASE * consecutive_misses)
+                    _emit(
+                        f"[WAIT] Still at {len(results)}/{target} after round {round_num}; sleeping {sleep_sec:.2f}s and continuing..."
+                    )
+                    if stop_event:
+                        stop_event.wait(timeout=sleep_sec)
+                    else:
+                        time.sleep(sleep_sec)
+                else:
+                    consecutive_misses = 0
+
+        _emit(f"Target complete: {len(results)}/{target} ASIF accounts generated.")
+        return results[:target]
 
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("  JXE BR RANK GLORY — GUEST ACCOUNT GENERATOR")
+    print("  ASIF BR RANK GLORY — GUARANTEED TARGET GENERATOR")
     print("=" * 60)
-    def _print_cb(msg):
+
+    def _print_cb(msg: str) -> None:
         print(f"[*] {msg}")
-    res = AccountGenerator.generate_batch(count=4, region="BD", prefix="JXE", callback=_print_cb)
-    print(f"\nCompleted! Generated {len(res)} accounts.")
-    for r in res:
-        print(f"UID: {r['uid']} | Password: {r['password']} | Name: {r['name']}")
+
+    res = AccountGenerator.generate_batch(count=4, region="BD", prefix="ASIF", callback=_print_cb)
+    print(f"\nCompleted! Generated {len(res)}/{4} accounts.")
+    for idx, r in enumerate(res, start=1):
+        print(f"[{idx}] UID: {r['uid']} | Password: {r['password']} | Name: {r['name']}")
